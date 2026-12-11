@@ -37,8 +37,11 @@
  */
 //----------------------------------------------------------------------
 #include <algorithm>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -131,6 +134,7 @@ URPositionHardwareInterface::on_init(const hardware_interface::HardwareInfo& sys
   urcl_position_commands_ = { { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } };
   urcl_position_commands_old_ = { { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } };
   urcl_velocity_commands_ = { { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } };
+  urcl_torque_commands_.fill(0.0);
   position_controller_running_ = false;
   velocity_controller_running_ = false;
   torque_controller_running_ = false;
@@ -710,6 +714,33 @@ URPositionHardwareInterface::on_configure(const rclcpp_lifecycle::State& previou
   ur_driver_->registerToolContactResultCallback(
       std::bind(&URPositionHardwareInterface::tool_contact_callback, this, std::placeholders::_1));
 
+  if (const char* trace = std::getenv("UR_TORQUE_TRACE"); trace && std::string_view(trace) == "1") {
+    if (auto node = get_node(); node && info_.joints.size() == urcl_torque_commands_.size()) {
+      auto publisher = node->create_publisher<TorqueTrace>("~/torque_write", rclcpp::SensorDataQoS());
+      RCLCPP_INFO(get_logger(), "Torque trace %s: firmware=%s feedback=%s friction_compensation=%d",
+                  publisher->get_topic_name(), version_info_.toString().c_str(),
+                  use_currents_as_efforts_ ? "actual_current[A]" : "actual_current_as_torque[Nm]",
+                  use_friction_compensation_);
+      torque_trace_ = std::make_unique<realtime_tools::RealtimePublisher<TorqueTrace>>(publisher);
+      auto& msg = torque_trace_->msg_;
+      for (const auto& joint : info_.joints) {
+        msg.joint_names.push_back(joint.name);
+        msg.interface_values.emplace_back().interface_names = { "attempted_torque" };
+        msg.interface_values.back().values.resize(1);
+      }
+      msg.joint_names.emplace_back("write_status");
+      auto& status = msg.interface_values.emplace_back();
+      status.interface_names = { "selected_mode", "runtime_state", "program_running", "fresh_rtde_packet",
+                                 "packet_gate_open", "result", "skip_mode", "skip_runtime", "skip_program",
+                                 "skip_packet", "trace_drops" };
+      status.values.resize(status.interface_names.size());
+      torque_skips_.fill(0);
+      torque_trace_drops_ = 0;
+    } else {
+      RCLCPP_WARN(get_logger(), "Torque trace requires a component node and six joints");
+    }
+  }
+
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -753,6 +784,7 @@ hardware_interface::CallbackReturn URPositionHardwareInterface::stop()
   }
 
   ur_driver_.reset();
+  torque_trace_.reset();
 
   unregisterUrclLogHandler();
 
@@ -805,6 +837,7 @@ hardware_interface::return_type URPositionHardwareInterface::read(const rclcpp::
     rtde_comm_has_been_started_ = true;
   }
   std::unique_ptr<rtde::DataPackage> data_pkg = ur_driver_->getDataPackage();
+  fresh_rtde_packet_ = static_cast<bool>(data_pkg);
 
   if (data_pkg) {
     packet_read_ = true;
@@ -906,16 +939,20 @@ hardware_interface::return_type URPositionHardwareInterface::write(const rclcpp:
   // If there is no interpreting program running on the robot, we do not want to send anything.
   // TODO(anyone): We would still like to disable the controllers requiring a writable interface. In ROS1
   // this was done externally using the controller_stopper.
-  if ((runtime_state_ == static_cast<uint32_t>(rtde::RUNTIME_STATE::PLAYING) ||
-       runtime_state_ == static_cast<uint32_t>(rtde::RUNTIME_STATE::PAUSING)) &&
-      robot_program_running_ && (!non_blocking_read_ || packet_read_)) {
+  const bool runtime_ready = runtime_state_ == static_cast<uint32_t>(rtde::RUNTIME_STATE::PLAYING) ||
+                             runtime_state_ == static_cast<uint32_t>(rtde::RUNTIME_STATE::PAUSING);
+  const bool program_running = robot_program_running_;
+  const bool packet_gate_open = !non_blocking_read_ || packet_read_;
+  int torque_result = -1;  // No attempt.
+  if (runtime_ready && program_running && packet_gate_open) {
     if (position_controller_running_) {
       ur_driver_->writeJointCommand(urcl_position_commands_, urcl::comm::ControlMode::MODE_SERVOJ, receive_timeout_);
 
     } else if (velocity_controller_running_) {
       ur_driver_->writeJointCommand(urcl_velocity_commands_, urcl::comm::ControlMode::MODE_SPEEDJ, receive_timeout_);
     } else if (torque_controller_running_) {
-      ur_driver_->writeJointCommand(urcl_torque_commands_, urcl::comm::ControlMode::MODE_TORQUE, receive_timeout_);
+      torque_result = ur_driver_->writeJointCommand(urcl_torque_commands_, urcl::comm::ControlMode::MODE_TORQUE,
+                                                    receive_timeout_);
     } else if (freedrive_mode_controller_running_ && freedrive_activated_) {
       ur_driver_->writeFreedriveControlMessage(urcl::control::FreedriveControlMessage::FREEDRIVE_NOOP);
 
@@ -941,6 +978,54 @@ hardware_interface::return_type URPositionHardwareInterface::write(const rclcpp:
     }
 
     packet_read_ = false;
+  }
+
+  if (torque_trace_) {
+    using urcl::comm::ControlMode;
+    auto mode = ControlMode::MODE_IDLE;
+    if (position_controller_running_) {
+      mode = ControlMode::MODE_SERVOJ;
+    } else if (velocity_controller_running_) {
+      mode = ControlMode::MODE_SPEEDJ;
+    } else if (torque_controller_running_) {
+      mode = ControlMode::MODE_TORQUE;
+    } else if (freedrive_mode_controller_running_ && freedrive_activated_) {
+      mode = ControlMode::MODE_FREEDRIVE;
+    } else if (passthrough_trajectory_controller_running_) {
+      mode = ControlMode::MODE_FORWARD;
+    }
+    // Count the first closed gate; mode is checked after the three transport gates.
+    if (!runtime_ready) {
+      ++torque_skips_[1];
+    } else if (!program_running) {
+      ++torque_skips_[2];
+    } else if (!packet_gate_open) {
+      ++torque_skips_[3];
+    } else if (mode != ControlMode::MODE_TORQUE) {
+      ++torque_skips_[0];
+    }
+    if (torque_trace_->trylock()) {
+      auto& msg = torque_trace_->msg_;
+      msg.header.stamp = time;
+      // urcl_torque_commands_ is the effort command interface the controller writes each cycle, so it
+      // holds the post-clamp command even when this write is gated; result/skip fields say if it sent.
+      for (size_t i = 0; i < urcl_torque_commands_.size(); ++i) {
+        msg.interface_values[i].values[0] = urcl_torque_commands_[i];
+      }
+      auto& status = msg.interface_values.back().values;
+      status[0] = static_cast<int>(mode);
+      status[1] = runtime_state_;
+      status[2] = program_running;
+      status[3] = fresh_rtde_packet_;
+      status[4] = packet_gate_open;
+      status[5] = torque_result;
+      std::copy(torque_skips_.begin(), torque_skips_.end(), status.begin() + 6);
+      status[10] = torque_trace_drops_;
+      torque_trace_->unlockAndPublish();
+    } else {
+      ++torque_trace_drops_;
+    }
+    fresh_rtde_packet_ = false;
   }
 
   return hardware_interface::return_type::OK;

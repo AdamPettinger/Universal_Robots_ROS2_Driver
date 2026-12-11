@@ -23,6 +23,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(backward_ros REQUIRED)
+find_package(control_msgs REQUIRED)
 find_package(controller_manager REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -31,6 +32,7 @@ find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(rclpy REQUIRED)
+find_package(realtime_tools REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -41,6 +43,7 @@ find_package(ur_msgs REQUIRED)
 include_directories(include)
 
 set(THIS_PACKAGE_INCLUDE_DEPENDS
+  control_msgs
   controller_manager
   controller_manager_msgs
   geometry_msgs
@@ -48,6 +51,7 @@ set(THIS_PACKAGE_INCLUDE_DEPENDS
   pluginlib
   rclcpp
   rclcpp_lifecycle
+  realtime_tools
   std_msgs
   std_srvs
   tf2_geometry_msgs

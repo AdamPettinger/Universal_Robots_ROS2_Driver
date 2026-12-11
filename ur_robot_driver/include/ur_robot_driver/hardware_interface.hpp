@@ -59,6 +59,8 @@
 
 // ROS
 #include "rclcpp/macros.hpp"
+#include "control_msgs/msg/dynamic_joint_state.hpp"
+#include "realtime_tools/realtime_publisher.hpp"
 #include "rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp"
 #include "rclcpp_lifecycle/state.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -189,7 +191,12 @@ protected:
   tf2::Quaternion tcp_rotation_quat_;
   Quaternion tcp_rotation_buffer;
 
-  bool packet_read_;
+  bool packet_read_{false};
+  bool fresh_rtde_packet_{false};
+  using TorqueTrace = control_msgs::msg::DynamicJointState;
+  std::unique_ptr<realtime_tools::RealtimePublisher<TorqueTrace>> torque_trace_;
+  std::array<uint64_t, 4> torque_skips_{};
+  uint64_t torque_trace_drops_{0};
 
   uint32_t runtime_state_;
   bool controllers_initialized_;
@@ -293,7 +300,7 @@ protected:
   std::array<double, 4> robot_status_bits_copy_;
   std::array<double, 11> safety_status_bits_copy_;
 
-  bool robot_program_running_;
+  std::atomic_bool robot_program_running_{false};
   bool non_blocking_read_;
   double robot_program_running_copy_;
 
